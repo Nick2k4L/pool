@@ -122,13 +122,15 @@ to avoid resource leaks). Returns nil on success.
 #### func (*ConnPool) Snapshot
 
 ```go
-func (p *ConnPool) Snapshot() []*PooledConn
+func (p *ConnPool) Snapshot() []ConnSnapshot
 ```
-Snapshot returns a point-in-time copy of all pooled connections' metadata.
-Each returned PooledConn is a shallow copy — the underlying net.Conn is
-shared with the pool, so callers must not Close or Write on it. Use
-Snapshot for diagnostics, monitoring, or testing where you need to inspect
-pool state without modifying it.
+Snapshot returns a read-only metadata snapshot of all pooled connections for
+diagnostics, monitoring, or testing purposes.
+
+Each returned ConnSnapshot is a value copy containing only metadata fields
+(Address, CreatedAt, LastUsedAt, IsInUse). No live net.Conn handle is reachable
+from the snapshot, so callers cannot accidentally corrupt pool state or trigger
+data races by interacting with the underlying connections.
 
 #### func (*ConnPool) Stats
 
@@ -136,6 +138,26 @@ pool state without modifying it.
 func (p *ConnPool) Stats() map[string]int
 ```
 Stats returns pool statistics
+
+#### type ConnSnapshot
+
+```go
+type ConnSnapshot struct {
+	// Address is the remote address string used as the pool key.
+	Address string
+	// CreatedAt is the time the connection was added to the pool.
+	CreatedAt time.Time
+	// LastUsedAt is the time the connection was last returned from Get().
+	LastUsedAt time.Time
+	// IsInUse reports whether the connection is currently checked out.
+	IsInUse bool
+}
+```
+
+ConnSnapshot is a read-only metadata copy of a pooled connection's state at a
+point in time. It carries no live resource handles and is safe to store,
+compare, and pass freely across goroutines without risk of corrupting pool
+state. Use Snapshot() to obtain values of this type.
 
 #### type PoolConfig
 
@@ -196,44 +218,13 @@ pool. Use this when the connection is known to be broken.
 
 ```go
 type PooledConn struct {
+	// Has unexported fields.
 }
 ```
 
 PooledConn represents a connection in the pool with metadata. All fields are
 unexported to prevent callers from mutating pool state without holding the pool
-mutex. Use the accessor methods for read access.
-
-#### func (*PooledConn) Address
-
-```go
-func (p *PooledConn) Address() string
-```
-Address returns the remote address string used as the pool key.
-
-#### func (*PooledConn) CreatedAt
-
-```go
-func (p *PooledConn) CreatedAt() time.Time
-```
-CreatedAt returns the time the connection was added to the pool.
-
-#### func (*PooledConn) IsInUse
-
-```go
-func (p *PooledConn) IsInUse() bool
-```
-IsInUse reports whether the connection is currently checked out of the pool.
-
-#### func (*PooledConn) LastUsedAt
-
-```go
-func (p *PooledConn) LastUsedAt() time.Time
-```
-LastUsedAt returns the time the connection was last returned from Get().
-
-#### func (*PooledConn) NetConn
-
-```go
-func (p *PooledConn) NetConn() net.Conn
-```
-NetConn returns the underlying network connection.
+mutex. PooledConn is an internal bookkeeping type; use Snapshot() to get a
+safe, read-only ConnSnapshot for diagnostics. No accessor on PooledConn hands
+out the live net.Conn, so callers cannot reach a mutex-protected connection and
+corrupt pool state from outside.

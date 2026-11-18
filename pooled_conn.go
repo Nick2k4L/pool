@@ -24,6 +24,12 @@ type ConnSnapshot struct {
 // All fields are unexported to prevent callers from mutating pool state
 // without holding the pool mutex. PooledConn is an internal bookkeeping
 // type; use Snapshot() to get a safe, read-only ConnSnapshot for diagnostics.
+//
+// No accessor on PooledConn hands out the live net.Conn. The only exported way
+// to inspect a pooled connection is ConnPool.Snapshot(), which returns
+// ConnSnapshot value copies carrying no live handle. This closes the
+// exported-NetConn ownership bypass (POOL-010 / GAP-2): callers can no longer
+// reach a mutex-protected net.Conn and corrupt pool state from outside.
 type PooledConn struct {
 	conn       net.Conn
 	created    time.Time
@@ -31,14 +37,3 @@ type PooledConn struct {
 	inUse      bool
 	remoteAddr string
 }
-
-// NetConn returns the underlying network connection.
-//
-// Deprecated: NetConn is retained for internal pool use only. Snapshot()
-// now returns []ConnSnapshot which carries no live net.Conn handle. Do not
-// call Close(), Write(), or Read() on this value from external code.
-func (p *PooledConn) NetConn() net.Conn { return p.conn }
-
-// ConnEntry is an alias for PooledConn following Go naming conventions.
-// Prefer ConnEntry in new code; PooledConn is retained for backward compatibility.
-type ConnEntry = PooledConn
