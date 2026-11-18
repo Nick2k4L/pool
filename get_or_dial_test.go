@@ -270,6 +270,70 @@ func TestGetOrDial_ConnectionReleasedAndReused(t *testing.T) {
 	}
 }
 
+// TestGetOrDial_CtxHonouredDuringHealthCheck pins POOL-001: GetOrDial must
+// thread the caller's ctx into the health check. When an existing idle
+// connection is found and its HealthCheck blocks on I/O, cancelling ctx must
+// interrupt the health check and make GetOrDial return promptly with
+// ctx.Err() — not stall indefinitely (and hold addrMu) waiting for the
+// health check to finish.
+func TestGetOrDial_CtxHonouredDuringHealthCheck(t *testing.T) {
+	const addr = "10.0.1.7:7777"
+	healthStarted := make(chan struct{}, 1)
+
+	pool := NewConnPool(&PoolConfig{
+		MaxSize: 5,
+		MaxAge:  time.Hour,
+		MaxIdle: time.Hour,
+		HealthCheck: func(c net.Conn) bool {
+			select {
+			case healthStarted <- struct{}{}:
+			default:
+			}
+			// Block on network I/O — unblocks when the conn is Closed.
+			var buf [1]byte
+			c.Read(buf[:]) //nolint:errcheck
+			return true
+		},
+	})
+	defer pool.Close()
+
+	// Seed an idle connection whose Read blocks until Close (blocking health check).
+	conn := newBlockingConn(addr)
+	if err := pool.Put(conn); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := pool.GetOrDial(ctx, addr, func(ctx context.Context) (net.Conn, error) {
+			t.Error("dial should not be reached when an existing connection is found")
+			return newMockConn(addr), nil
+		})
+		result <- err
+	}()
+
+	// Wait for the health check to start, then cancel ctx.
+	select {
+	case <-healthStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("health check never started")
+	}
+	cancel()
+
+	// POOL-001: GetOrDial must return promptly with ctx.Err().
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected context.Canceled, got: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("GetOrDial did not return within 500ms after ctx cancellation (POOL-001: ctx ignored during HealthCheck)")
+	}
+}
+
 // --- ReadyCheck tests ---
 
 func TestPut_ReadyCheckPasses(t *testing.T) {
@@ -317,6 +381,33 @@ func TestPut_ReadyCheckFails(t *testing.T) {
 	stats := pool.Stats()
 	if stats.Total != 0 {
 		t.Errorf("expected total=0 (connection rejected), got %d", stats.Total)
+	}
+}
+
+// TestPut_ReadyCheckFails_ClosesConnection pins POOL-002: when ReadyCheck
+// returns false, Put must close the connection itself — not merely reject it
+// from the pool. Callers who ignore the returned CONNECTION_NOT_READY error
+// (e.g. a deferred conn.Close() wrapper that swallows Put errors, as go-noise
+// does) must not leak the file descriptor.
+func TestPut_ReadyCheckFails_ClosesConnection(t *testing.T) {
+	pool := NewConnPool(&PoolConfig{
+		MaxSize: 5,
+		MaxAge:  time.Hour,
+		MaxIdle: time.Hour,
+		ReadyCheck: func(c net.Conn) bool {
+			return false // never ready
+		},
+	})
+	defer pool.Close()
+
+	conn := newMockConn("10.0.1.6:6666")
+	if err := pool.Put(conn); err == nil {
+		t.Fatal("Put should fail when ReadyCheck returns false")
+	}
+
+	// POOL-002: the pool owns and closes the rejected connection.
+	if !conn.IsClosed() {
+		t.Error("Put must close the connection when ReadyCheck returns false (POOL-002 FD leak)")
 	}
 }
 

@@ -187,12 +187,16 @@ func (p *ConnPool) getOrDialMu(remoteAddr string) (*sync.Mutex, error) {
 // LOCKING AND HEALTH CHECK: When the per-address dial lock (addrMu) is held
 // and a re-check of the pool finds an existing connection, HealthCheck is
 // executed while addrMu is still held. The lock is released immediately after
-// Get() returns, so the HealthCheck itself runs within the lock window.
+// the re-check returns, so the HealthCheck itself runs within the lock window.
 // Callers providing a HealthCheck that performs blocking I/O (e.g., a Noise
 // ping round-trip) should be aware that concurrent GetOrDial calls for the
-// same address will be serialised for the duration of each health check.
-// For workloads with many concurrent callers per address and a slow
-// HealthCheck, prefer GetWithContext() with a timeout to bound latency.
+// same address are serialised for the duration of each health check. The
+// caller's ctx is now threaded into the health check (POOL-001): cancelling
+// ctx interrupts a blocking HealthCheck (the candidate connection is closed
+// and removed) so GetOrDial returns promptly with ctx.Err() rather than
+// stalling indefinitely. For workloads with many concurrent callers per
+// address and a slow HealthCheck, still pass a ctx with a deadline to bound
+// latency.
 //
 // ADDRESSING: This function pools connections under the user-provided remoteAddr
 // parameter, allowing logical addressing (e.g., "proxy:8080"). This differs
@@ -201,8 +205,11 @@ func (p *ConnPool) getOrDialMu(remoteAddr string) (*sync.Mutex, error) {
 // logical address, maintaining consistency. Users should not mix GetOrDial with
 // manual Put() calls on the same connection unless the addresses match exactly.
 func (p *ConnPool) GetOrDial(ctx context.Context, remoteAddr string, dial func(ctx context.Context) (net.Conn, error)) (PooledConnection, error) {
-	// Fast path: try to get an existing connection.
-	if conn := p.Get(remoteAddr); conn != nil {
+	// Fast path: try to get an existing connection. Use GetWithContext so the
+	// caller's ctx is honoured during the health check (POOL-001): a blocking
+	// HealthCheck is interrupted when ctx is cancelled instead of stalling
+	// GetOrDial indefinitely.
+	if conn := p.GetWithContext(ctx, remoteAddr); conn != nil {
 		return conn, nil
 	}
 
@@ -224,8 +231,12 @@ func (p *ConnPool) GetOrDial(ctx context.Context, remoteAddr string, dial func(c
 	}()
 
 	// Re-check after acquiring the per-address lock — another goroutine
-	// may have dialed and put a connection while we waited.
-	if conn := p.Get(remoteAddr); conn != nil {
+	// may have dialed and put a connection while we waited. Use
+	// GetWithContext so the caller's ctx is honoured during the health check
+	// (POOL-001): if ctx is cancelled while a blocking HealthCheck runs, the
+	// candidate is closed and nil is returned, and the ctx.Err() guard below
+	// releases addrMu promptly.
+	if conn := p.GetWithContext(ctx, remoteAddr); conn != nil {
 		addrMu.Unlock()
 		unlocked = true
 		return conn, nil
@@ -374,9 +385,16 @@ func (p *ConnPool) putAndGet(remoteAddr string, conn net.Conn) (PooledConnection
 //
 // Callers must only Put() connections whose Noise handshake has been
 // completed. If a ReadyCheck callback is configured in PoolConfig, it is
-// called before pooling; the connection is rejected (closed) if the check
-// returns false. Without a ReadyCheck, it is the caller's responsibility
-// to ensure the connection is in a usable state.
+// called before pooling. If ReadyCheck returns false, Put closes the
+// connection itself and returns a CONNECTION_NOT_READY error — the caller
+// does NOT need to (and must not) call conn.Close() again. This matches the
+// pool's ownership of the connection on every other Put() rejection path
+// (POOL_CLOSED, POOL_FULL) and on the GetOrDial dial path. Without a
+// ReadyCheck, it is the caller's responsibility to ensure the connection is
+// in a usable state.
+//
+// Note: the CONNECTION_ALREADY_POOLED (double-put) case is the one exception
+// where Put does NOT close the connection — the caller still owns it.
 //
 // ADDRESSING (AUDIT L-1): Put() uses conn.RemoteAddr().String() as the pool
 // key, which reflects the connection's physical address. This differs from
@@ -418,10 +436,20 @@ func (p *ConnPool) Put(conn net.Conn) error {
 	}
 
 	if !ready {
+		// ReadyCheck failed (or panicked). The pool owns the connection on this
+		// path and closes it so callers who ignore the returned error — e.g. a
+		// deferred conn.Close() wrapper that swallows Put errors — do not leak
+		// the file descriptor (POOL-002). This matches putAndGet (the GetOrDial
+		// dial path) and the POOL_CLOSED/POOL_FULL rejections above.
+		if err := conn.Close(); err != nil {
+			log.WithFields(logger.Fields{
+				"pkg": "pool", "func": "ConnPool.Put",
+			}).Warnf("failed to close connection rejected by ReadyCheck: %v", err)
+		}
 		return oops.
 			Code("CONNECTION_NOT_READY").
 			In("pool").
-			Errorf("connection failed ReadyCheck; not pooled")
+			Errorf("connection failed ReadyCheck; not pooled (connection closed)")
 	}
 
 	addr := conn.RemoteAddr()

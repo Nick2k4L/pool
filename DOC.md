@@ -86,9 +86,14 @@ Put adds a connection to the pool for reuse.
 
 Callers must only Put() connections whose Noise handshake has been
 completed. If a ReadyCheck callback is configured in PoolConfig, it is
-called before pooling; the connection is rejected (closed) if the check
-returns false. Without a ReadyCheck, it is the caller's responsibility
-to ensure the connection is in a usable state.
+called before pooling. If ReadyCheck returns false, Put closes the
+connection itself and returns a CONNECTION_NOT_READY error — the caller
+does NOT need to (and must not) call conn.Close() again. Without a
+ReadyCheck, it is the caller's responsibility to ensure the connection is
+in a usable state.
+
+Note: the CONNECTION_ALREADY_POOLED (double-put) case is the one exception
+where Put does NOT close the connection — the caller still owns it.
 
 #### func (*ConnPool) Release
 
